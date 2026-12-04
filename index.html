@@ -34,6 +34,12 @@ button:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
 #o2Label.fart{color:var(--fartair)}
 #hp{background:linear-gradient(90deg,#e04848,var(--hp))}
 #gas{background:linear-gradient(90deg,#c99400,#ffd84d)}
+.bar.xp{height:6px}
+#xp{background:linear-gradient(90deg,#8fb8d8,#e6f4ff)}
+#lvLabel{color:#cfe8ff}
+.card .lvup{color:var(--fartair);font-weight:800}
+.card .lost{color:#ff9a9a}
+.card .reset{margin-top:10px;width:100%;min-height:40px;border-radius:12px;background:rgba(255,255,255,.1);font-size:13px;font-weight:800}
 /* おなら呼吸に必要な量の目印（白い線）。足りていると光る */
 .gaswrap{position:relative}
 #gasMark{position:absolute;top:-4px;bottom:-4px;width:3px;margin-left:-1.5px;border-radius:2px;background:rgba(255,255,255,.35)}
@@ -107,6 +113,7 @@ button:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
     <div class="row"><span id="o2Label">酸素</span><div class="bar"><i id="o2"></i></div></div>
     <div class="row"><span>HP</span><div class="bar"><i id="hp"></i></div></div>
     <div class="row"><span>おなら</span><div class="gaswrap"><div class="bar"><i id="gas"></i></div><b id="gasMark" title="ここを超えるとおなら呼吸できる"></b></div></div>
+    <div class="row"><span id="lvLabel">Lv.1</span><div class="bar xp" title="経験値"><i id="xp"></i></div></div>
   </div>
   <div id="goal"></div>
   </div>
@@ -203,13 +210,13 @@ Assets.load();
 const CONFIG = {
   TILE: 32,
   VIEW: 420,               // 画面の短い辺に映る範囲（ワールド座標px）
-  O2_MAX: 100,
+  O2_MAX: 100,             // 酸素の上限（Lv1のとき。レベルで増える）
   O2_DRAIN: 2.6,           // 水中で1秒あたりに減る酸素
   O2_SURFACE: 45,          // 水面で1秒あたりに回復する酸素
-  HP_MAX: 100,
+  HP_MAX: 100,             // 体力の上限（Lv1のとき。レベルで増える）
   HP_DRAIN: 9,             // 酸素ゼロのとき1秒あたりに減るHP
 
-  GAS_MAX: 100,            // おならゲージの最大値
+  GAS_MAX: 100,            // おならゲージの上限（Lv1のとき。レベルで増える）
   GAS_START: 100,
   JET_RATE: 30,            // 噴射中に1秒あたり消費するおなら
   JET_ACCEL: 1050,         // 噴射の加速度
@@ -233,6 +240,19 @@ const CONFIG = {
   DEEP_ROW: 34,            // マップのこの行より下が深海
   DEEP_O2_MULT: 1.7,       // 深海の最深部での酸素の減りの倍率（深いほど増える）
   METERS_PER_TILE: 1.5,    // 水深表示：1マスあたりのメートル
+
+  // 経験値と成長（船に戻ると経験値が入り、レベルが上がると上限が伸びる）
+  EXP_PER_METER: 1,        // 1回の潜水で到達した最深の水深1mあたりの経験値
+  EXP_TREASURE: 150,       // 宝物1個を船に持ち帰ったときの経験値
+  FAINT_EXP_RATE: 0.3,     // 気絶したときにもらえる経験値の割合（宝物は失う）
+  REPORT_MIN_DEPTH: 15,    // これより浅い潜水では帰還報告を出さない（宝物を持っていれば出す）
+  LEVEL_BASE: 100,         // Lv1→2に必要な経験値
+  LEVEL_STEP: 60,          // レベルごとに必要経験値が増える量
+  LEVEL_MAX: 30,
+  GROW_O2: 8,              // 1レベルごとに増える酸素の上限
+  GROW_HP: 8,              // 1レベルごとに増える体力の上限
+  GROW_GAS: 6,             // 1レベルごとに増えるおならの上限
+  FAINT_TIME: 2.5,         // 気絶して視界が染まりきるまでの秒数
 
   SWIM_ACCEL: 650,
   SWIM_MAX: 165,
@@ -385,19 +405,54 @@ const Input = {
 };
 
 // ============================================================
+// 4b. 成長（レベルと経験値。ブラウザに保存される）
+// ============================================================
+const SAVE_KEY = 'pukupuku-save-v1';
+const Progress = {
+  level: 1, exp: 0,
+  load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+      if (d) { this.level = Math.max(1, Math.min(CONFIG.LEVEL_MAX, d.level | 0)); this.exp = Math.max(0, d.exp | 0); }
+    } catch (e) {}
+  },
+  save() { try { localStorage.setItem(SAVE_KEY, JSON.stringify({level: this.level, exp: this.exp})); } catch (e) {} },
+  need() { return CONFIG.LEVEL_BASE + CONFIG.LEVEL_STEP * (this.level - 1); },
+  max(kind, level = this.level) {
+    const C = CONFIG, L = level - 1;
+    return kind === 'o2' ? C.O2_MAX + C.GROW_O2 * L : kind === 'hp' ? C.HP_MAX + C.GROW_HP * L : C.GAS_MAX + C.GROW_GAS * L;
+  },
+  // 経験値を足して、上がる前と後のレベルを返す
+  add(n) {
+    const from = this.level;
+    this.exp += Math.max(0, Math.round(n));
+    while (this.level < CONFIG.LEVEL_MAX && this.exp >= this.need()) { this.exp -= this.need(); this.level++; }
+    if (this.level >= CONFIG.LEVEL_MAX) this.exp = 0;
+    this.save();
+    return {from, to: this.level};
+  },
+  reset() { this.level = 1; this.exp = 0; this.save(); },
+};
+Progress.load();
+
+// ============================================================
 // 5. プレイヤー（緑の人型スライム）
 // ============================================================
 const Player = {
   reset() {
     Object.assign(this, {
       w: 26, h: 16, x: World.start.x - 13, y: World.start.y - 8, vx: 0, vy: 0, face: 1,
-      o2: CONFIG.O2_MAX, hp: CONFIG.HP_MAX, gas: CONFIG.GAS_START,
-      treasure: 0, kick: 0, hurt: 0, inv: 0, msgCool: 0,
+      o2: Progress.max('o2'), hp: Progress.max('hp'), gas: Progress.max('gas'),
+      carried: [], kick: 0, hurt: 0, inv: 0, msgCool: 0,
       jetting: false, jetDir: {x: 1, y: 0}, fartAir: false, poisoned: false, wasDeep: false,
     });
   },
   get cx() { return this.x + this.w / 2; },
   get cy() { return this.y + this.h / 2; },
+  get maxO2() { return Progress.max('o2'); },
+  get maxHP() { return Progress.max('hp'); },
+  get maxGas() { return Progress.max('gas'); },
+  depthM() { return Math.max(0, Math.round((this.cy - World.waterTop) / T * CONFIG.METERS_PER_TILE)); },
   inWater() { return !World.isAir(this.cx, this.cy); },
   underwater() { return !World.isAir(this.cx, this.y + 4); },   // 頭が空気に出ていなければ水中
   nearBoat() { return Math.abs(this.cx - World.start.x) < 80 && this.y < World.waterTop + 24; },
@@ -434,7 +489,7 @@ const Player = {
       }
     }
     if (!this.jetting && wasJetting) Sound.jetStop();
-    if (!this.jetting) this.gas = Math.min(C.GAS_MAX, this.gas + C.GAS_REGEN * dt); // 時間でわずかに回復
+    if (!this.jetting) this.gas = Math.min(this.maxGas, this.gas + C.GAS_REGEN * dt); // 時間でわずかに回復
 
     if (water) {
       const drag = Math.exp(-C.WATER_DRAG * dt);
@@ -455,13 +510,13 @@ const Player = {
       this.o2 = Math.max(0, this.o2 - C.O2_DRAIN * deepMult * (this.fartAir ? C.FART_AIR_O2_MULT : 1) * dt);
     } else {
       // 水面・空気だまりで息をしている：酸素回復、HPもゆっくり回復（船のそばでは一気に）
-      this.o2 = Math.min(C.O2_MAX, this.o2 + C.O2_SURFACE * dt);
+      this.o2 = Math.min(this.maxO2, this.o2 + C.O2_SURFACE * dt);
       if (this.fartAir) { this.fartAir = false; FX.text(this.cx, this.y - 12, 'ぷはっ！ 新鮮な空気', '#ffffff'); }
-      if (this.hp < C.HP_MAX) this.hp = Math.min(C.HP_MAX, this.hp + C.AIR_HEAL * dt);
+      if (this.hp < this.maxHP) this.hp = Math.min(this.maxHP, this.hp + C.AIR_HEAL * dt);
     }
     // 船のそば（水面付近）にいる間は、波で上下していてもHPが一気に回復
-    if (this.nearBoat() && this.hp < C.HP_MAX) {
-      this.hp = Math.min(C.HP_MAX, this.hp + C.BOAT_HEAL * dt);
+    if (this.nearBoat() && this.hp < this.maxHP) {
+      this.hp = Math.min(this.maxHP, this.hp + C.BOAT_HEAL * dt);
       if (this.msgCool <= 0) { this.say('船で休憩…HP回復', '#b6f08a'); this.msgCool = 2; }
     }
     if (this.o2 <= 0) { this.hp = Math.max(0, this.hp - C.HP_DRAIN * dt); this.hurt = 0.2; }
@@ -496,7 +551,7 @@ const Player = {
     if (this.gas < CONFIG.BREATH_GAS) { if (this.msgCool <= 0) this.say(`おならが足りない（${CONFIG.BREATH_GAS}%必要）`, '#cfd8e3'); return; }
     this.gas -= CONFIG.BREATH_GAS;
     const before = this.o2;
-    this.o2 = Math.min(CONFIG.O2_MAX, this.o2 + CONFIG.BREATH_O2);
+    this.o2 = Math.min(this.maxO2, this.o2 + CONFIG.BREATH_O2);
     this.fartAir = true;
     Game.flashOn(); Sound.breathe();
     FX.fartBurst(this.cx, this.cy);
@@ -585,11 +640,12 @@ const Heart = {
   spike(n) { if (!this.dying) this.bpm = Math.min(200, this.bpm + n); },
   target() {
     const P = Player, C = CONFIG;
+    if (Game.state === 'faint') { this.dying = true; return 25; }   // 気絶：鼓動が弱まっていく
     this.dying = P.o2 <= 0 && P.hp <= 10;
     if (this.dying) return 30 + ((P.hp / 10) ** 2) * 90;    // 限界が近いほど急激に落ちる
     let t = 80;
     if (P.o2 < 50) t += (1 - P.o2 / 50) * 55;              // 酸素の消耗
-    t += (1 - P.hp / C.HP_MAX) * 45;                        // 体力の消耗
+    t += (1 - P.hp / P.maxHP) * 45;                        // 体力の消耗
     if (P.fartAir) t += 55;                                 // 臭くて苦しい
     if (P.poisoned) t += 15;
     if (P.jetting) t += 6;
@@ -610,7 +666,7 @@ const Heart = {
   },
   beat(period) {
     if (!reduceMotion) $('heartIcon').animate([{transform: 'scale(1.3)'}, {transform: 'scale(1)'}], {duration: Math.min(220, period * 500), easing: 'ease-out'});
-    if (Game.state === 'play' && (this.bpm >= 115 || this.dying)) Sound.heartbeat(this.dying ? 0.6 : Math.min(0.45, 0.15 + (this.bpm - 115) / 250));
+    if ((Game.state === 'play' || Game.state === 'faint') && (this.bpm >= 115 || this.dying)) Sound.heartbeat(this.dying ? 0.6 : Math.min(0.45, 0.15 + (this.bpm - 115) / 250));
   },
   color() { return this.dying || this.bpm >= 150 ? '#ff6b6b' : this.bpm >= 110 ? '#ffe14d' : '#7dffa8'; },
   draw() {
@@ -784,18 +840,58 @@ const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const Game = {
   state: 'title', time: 0, total: 0, cam: {x: 0, y: 0}, scale: 1, bubbleT: 0, clock: 0, dt: 0, flash: 0, alarmT: 0,
   vis: {dark: 0, yellow: 0, green: 0}, depth: 0, // 視界の悪さ（0〜1）、深さ（0〜1）
+  banked: 0,                       // 船に持ち帰った宝物の数
+  dive: {maxM: 0},                 // 今回の潜水で到達した最深の水深
+  faintT: 0, faintColor: '0,0,0', report: null,
   reset() {
     World.load(); Player.reset(); Enemies.load(); Heart.reset();
     FX.parts = []; FX.texts = [];
     this.total = World.items.filter(i => i.type === 'treasure').length;
     this.time = 0; this.flash = 0; this.alarmT = 0; this.vis = {dark: 0, yellow: 0, green: 0};
+    this.banked = 0; this.dive = {maxM: 0}; this.faintT = 0;
     this.cam.x = Player.cx; this.cam.y = Player.cy;
   },
   start() { Input.clear(); this.reset(); this.state = 'play'; UI.hide(); },
+  // 船に帰還：最深の水深と持ち帰った宝物で経験値。体力などは全回復
+  returnHome() {
+    const C = CONFIG, P = Player, n = P.carried.length;
+    const depthExp = Math.floor(this.dive.maxM * C.EXP_PER_METER), treasureExp = n * C.EXP_TREASURE;
+    this.banked += n; P.carried = [];
+    const lv = Progress.add(depthExp + treasureExp);
+    this.report = {kind: 'report', maxM: this.dive.maxM, n, depthExp, treasureExp, lv};
+    P.o2 = P.maxO2; P.hp = P.maxHP; P.gas = P.maxGas; P.fartAir = false; P.vx = P.vy = 0;
+    this.dive = {maxM: 0};
+    Sound.jetStop(); Input.clear();
+    if (this.banked >= this.total) { this.state = 'clear'; Sound.clear(); }
+    else { this.state = 'report'; Sound.treasure(); }
+    UI.show(this.state);
+  },
+  // 気絶：視界が染まりきったら、宝物を失って船に戻される
+  faintEnd() {
+    const C = CONFIG, P = Player, lost = P.carried.length;
+    for (const it of P.carried) it.got = false;   // 落とした宝物は元の場所へ
+    const exp = Math.floor(this.dive.maxM * C.EXP_PER_METER * C.FAINT_EXP_RATE);
+    const lv = Progress.add(exp);
+    this.report = {kind: 'fainted', maxM: this.dive.maxM, lost, exp, lv};
+    Player.reset(); Heart.reset(); FX.parts = []; FX.texts = [];
+    this.dive = {maxM: 0}; this.alarmT = 0;
+    this.cam.x = Player.cx; this.cam.y = Player.cy;
+    this.state = 'fainted'; UI.show('fainted');
+  },
+  // 報告・気絶の画面から次の潜水へ
+  nextDive() {
+    this.state = 'play'; this.faintT = 0; this.vis = {dark: 0, yellow: 0, green: 0};
+    Input.clear(); UI.hide();
+  },
   flashOn() { this.flash = 1; },
   update(dt) {
     this.clock += dt; this.dt = dt;
     this.flash = Math.max(0, this.flash - dt * 3.5);
+    if (this.state === 'faint') {
+      this.faintT += dt; Heart.update(dt); FX.update(dt);
+      if (this.faintT >= CONFIG.FAINT_TIME) this.faintEnd();
+      return;
+    }
     if (this.state !== 'play') { Sound.jetStop(); FX.update(dt); return; }
     this.time += dt;
     if (Input.breathQueued) { Player.breathe(); Input.breathQueued = false; }
@@ -803,22 +899,23 @@ const Game = {
     Enemies.update(dt);
     this.depth = Math.max(0, Math.min(1, (Player.cy - World.waterTop) / (World.h - World.waterTop - 64)));
     Heart.update(dt);
+    this.dive.maxM = Math.max(this.dive.maxM, Player.depthM());
 
     // アイテム取得
     for (const it of World.items) {
       if (it.got || Math.hypot(it.x - Player.cx, it.y - Player.cy) > 24) continue;
       if (it.type === 'treasure') {
-        it.got = true; Player.treasure++; Sound.treasure();
-        FX.text(it.x, it.y - 16, `宝物ゲット！ ${Player.treasure}/${this.total}`, '#ffd25e');
-        if (Player.treasure === this.total) FX.text(it.x, it.y + 4, 'スタート地点へ戻ろう！', '#ffffff');
-      } else if (it.type === 'shell' && Player.hp < CONFIG.HP_MAX) { // HP満タンのときは残しておく
+        it.got = true; Player.carried.push(it); Sound.treasure();
+        FX.text(it.x, it.y - 16, `宝物ゲット！ 船に持ち帰ろう（所持 ${Player.carried.length}）`, '#ffd25e');
+        if (this.banked + Player.carried.length === this.total) FX.text(it.x, it.y + 4, 'これで最後！ 船へ戻ろう', '#ffffff');
+      } else if (it.type === 'shell' && Player.hp < Player.maxHP) { // HP満タンのときは残しておく
         it.got = true;
-        const add = Math.min(CONFIG.SHELL_HEAL, CONFIG.HP_MAX - Player.hp);
+        const add = Math.min(CONFIG.SHELL_HEAL, Player.maxHP - Player.hp);
         Player.hp += add; Sound.heal();
         FX.text(it.x, it.y - 16, `貝の力でHP回復 +${Math.round(add)}`, '#ffc6dc');
-      } else if (it.type === 'bean' && Player.gas < CONFIG.GAS_MAX) { // 満タンのときは豆を残しておく
+      } else if (it.type === 'bean' && Player.gas < Player.maxGas) { // 満タンのときは豆を残しておく
         it.got = true;
-        const add = Math.min(CONFIG.BEAN_GAS, CONFIG.GAS_MAX - Player.gas);
+        const add = Math.min(CONFIG.BEAN_GAS, Player.maxGas - Player.gas);
         Player.gas += add; Sound.bean();
         FX.text(it.x, it.y - 16, `豆を食べた！ おなら+${Math.round(add)}`, '#b6f08a');
       }
@@ -840,7 +937,7 @@ const Game = {
     } else this.alarmT = 0;
 
     // 視界の悪さ（ピンチほど外側から狭まる）
-    const lost = 1 - P.hp / C.HP_MAX;
+    const lost = 1 - P.hp / P.maxHP;
     const pinch = Math.max(P.o2 < C.O2_LOW ? (1 - P.o2 / C.O2_LOW) * 0.45 : 0, P.hp < 50 ? (1 - P.hp / 50) * 0.6 : 0);
     // おなら呼吸中は、酸素が尽きても黒ではなく黄色のまま狭まっていく
     const darkTarget = P.fartAir ? 0 : P.o2 <= 0 ? 0.5 + 0.5 * lost : pinch; // 酸素ゼロ：HPが減るほど黒く
@@ -851,10 +948,13 @@ const Game = {
     this.vis.yellow += (yellowTarget - this.vis.yellow) * k;
     this.vis.green += (greenTarget - this.vis.green) * k;
 
-    // ゲームオーバー判定を先に、その後クリア判定
-    if (Player.hp <= 0) { this.state = 'over'; Sound.jetStop(); UI.show('over'); return; }
-    const home = Math.hypot(Player.cx - World.start.x, Player.cy - World.start.y) < 70;
-    if (Player.treasure === this.total && home) { this.state = 'clear'; Sound.jetStop(); Sound.clear(); UI.show('clear'); }
+    // 気絶の判定を先に。その後、船に戻ったら帰還（宝物を持っているか、ある程度潜ったとき）
+    if (Player.hp <= 0) {
+      this.state = 'faint'; this.faintT = 0; this.faintColor = P.fartAir ? '150,130,10' : '0,0,0';
+      Sound.jetStop(); Input.clear(); FX.text(P.cx, P.y - 12, '意識が…', '#ffffff');
+      return;
+    }
+    if (P.nearBoat() && (P.carried.length > 0 || this.dive.maxM >= C.REPORT_MIN_DEPTH)) this.returnHome();
   },
 };
 
@@ -913,7 +1013,12 @@ const Render = {
     this.vignette(px, py, far, s, Game.vis.green, '40,110,20', 0.75);
     this.vignette(px, py, far, s, Game.vis.yellow, '150,130,10', 0.92);
     this.vignette(px, py, far, s, Game.vis.dark, '0,0,0', 0.97);
-    if (Player.hurt > 0) {
+    // 気絶：視界が完全に黒（おなら呼吸中は黄色）に染まる
+    if (Game.state === 'faint' || Game.state === 'fainted') {
+      const a = Game.state === 'fainted' ? 1 : Math.min(1, Game.faintT / (CONFIG.FAINT_TIME * 0.7));
+      ctx.fillStyle = `rgba(${Game.faintColor},${a})`; ctx.fillRect(0, 0, vw, vh);
+    }
+    if (Player.hurt > 0 && Game.state === 'play') {
       const a = reduceMotion ? 0.14 : 0.12 + 0.08 * Math.sin(Game.clock * 12);
       ctx.fillStyle = `rgba(255,60,60,${a})`; ctx.fillRect(0, 0, vw, vh);
     }
@@ -1159,7 +1264,7 @@ const Render = {
     ctx.globalAlpha = 1;
   },
   homeArrow(ox, oy, s) {
-    if (Game.state !== 'play' || Player.treasure < Game.total) return;
+    if (Game.state !== 'play' || !Player.carried.length || Game.banked + Player.carried.length < Game.total) return;
     const sx = (World.start.x - ox) * s, sy = (World.start.y - oy) * s;
     if (sx > 0 && sx < vw && sy > 0 && sy < vh) return;
     const cx = vw / 2, cy = vh / 2, a = Math.atan2(sy - cy, sx - cx);
@@ -1185,22 +1290,48 @@ const HELP = `<dl>
 <p>クラゲやトゲトゲ魚に当たるとダメージ。噴射の<b>後ろに出るガス</b>を浴びせると、敵はひるんでしばらく無害になります。</p>
 <p>緑のもやは<b>毒ガス</b>。中にいるとHPと酸素が減ります（おなら呼吸の泡の中なら防げます）。洞窟の天井の<b>空気だまり</b>に顔を出せば、水面と同じく息ができてHPも少しずつ回復。<b>船のそば</b>ではHPが一気に回復し、<b>貝</b>を拾ってもHPが回復します。</p>
 <p>おならは時間でわずかにたまり、海底の<b>豆</b>でも補給できます。ピンチになるほど視界が狭まっていくので注意。</p>
-<p>さらに深い<b>深海</b>では、深く潜るほど酸素の減りが速くなります。毒ガスの迷路の奥には宝物と、毒のない小さな空気だまりが隠れています。</p>`;
+<p>さらに深い<b>深海</b>では、深く潜るほど酸素の減りが速くなります。毒ガスの迷路の奥には宝物と、毒のない小さな空気だまりが隠れています。</p>
+<p>拾った宝物は<b>船に持ち帰って</b>はじめて手に入ります。船に戻ると、深く潜った分と持ち帰った宝物の分だけ<b>経験値</b>が入り、レベルが上がると酸素・HP・おならの上限が増えます。HPが尽きると<b>気絶</b>して船に戻され、持っていた宝物は元の場所に戻ってしまいます（経験値も少しだけ）。</p>`;
+const lvLine = lv => lv.to > lv.from
+  ? `<p class="lvup">レベルアップ！ Lv.${lv.from} → Lv.${lv.to}<br>酸素 ${Progress.max('o2', lv.from)}→${Progress.max('o2', lv.to)}・HP ${Progress.max('hp', lv.from)}→${Progress.max('hp', lv.to)}・おなら ${Progress.max('gas', lv.from)}→${Progress.max('gas', lv.to)}</p>`
+  : `<p>Lv.${Progress.level}・次のレベルまで あと ${Progress.need() - Progress.exp} EXP</p>`;
 
 const UI = {
   show(kind) {
     const card = $('card'), p = Player;
     const time = `${Math.floor(Game.time / 60)}分${String(Math.floor(Game.time % 60)).padStart(2, '0')}秒`;
     if (kind === 'title') card.innerHTML = `<h1>プクプク<span>海底探検</span></h1>
-      <p>緑のスライムになって、海に沈んだ宝物を${Game.total}つ集め、スタートの船まで帰ってこよう。</p>${HELP}
-      <button class="go" id="goBtn">はじめる</button>`;
+      <p>緑のスライムになって、海に沈んだ宝物を${Game.total}つ、スタートの船に持ち帰ろう。</p>
+      ${Progress.level > 1 || Progress.exp > 0 ? `<p class="lvup">現在 Lv.${Progress.level}（酸素 ${Progress.max('o2')}・HP ${Progress.max('hp')}・おなら ${Progress.max('gas')}）</p>` : ''}
+      ${HELP}
+      <button class="go" id="goBtn">はじめる</button>
+      ${Progress.level > 1 || Progress.exp > 0 ? '<button class="reset" id="resetBtn">成長をリセット</button>' : ''}`;
     if (kind === 'help') card.innerHTML = `<h1>操作方法</h1>${HELP}<button class="go" id="goBtn">つづける</button>`;
-    if (kind === 'clear') card.innerHTML = `<h1>帰還成功！</h1><div class="big">タイム ${time}</div>
-      <p>宝物 ${p.treasure}/${Game.total}・残りHP ${Math.ceil(p.hp)}・おなら残り ${Math.round(p.gas)}%</p><button class="go" id="goBtn">もう一度あそぶ</button>`;
-    if (kind === 'over') card.innerHTML = `<h1>力尽きた…</h1><p>酸素切れと敵に注意。おなら呼吸は水面に出るまでHPが減り続けるので、早めに浮上しよう。</p>
-      <p>集めた宝物 ${p.treasure}/${Game.total}</p><button class="go" id="goBtn">リトライ</button>`;
+    const r = Game.report;
+    if (kind === 'report') card.innerHTML = `<h1>帰還！</h1>
+      <dl><dt>最深到達</dt><dd>${r.maxM}m → +${r.depthExp} EXP</dd>
+      <dt>持ち帰った宝物</dt><dd>${r.n}個 → +${r.treasureExp} EXP</dd></dl>
+      <div class="big">+${r.depthExp + r.treasureExp} EXP</div>${lvLine(r.lv)}
+      <p>船にある宝物 ${Game.banked} / ${Game.total}</p><button class="go" id="goBtn">もう一度潜る</button>`;
+    if (kind === 'fainted') card.innerHTML = `<h1>気絶…</h1><p>気がつくと、船の上に引き上げられていた。</p>
+      ${r.lost ? `<p class="lost">持っていた宝物 ${r.lost}個を海に落としてしまった（元の場所に戻っています）。</p>` : ''}
+      <dl><dt>最深到達</dt><dd>${r.maxM}m → +${r.exp} EXP（気絶で減少）</dd></dl>${lvLine(r.lv)}
+      <p>船にある宝物 ${Game.banked} / ${Game.total}</p><button class="go" id="goBtn">もう一度潜る</button>`;
+    if (kind === 'clear') card.innerHTML = `<h1>全部の宝物を持ち帰った！</h1><div class="big">タイム ${time}</div>
+      ${r ? `<p>最後の潜水 +${r.depthExp + r.treasureExp} EXP</p>${lvLine(r.lv)}` : ''}
+      <p>宝物 ${Game.banked}/${Game.total}・Lv.${Progress.level}</p><button class="go" id="goBtn">もう一度あそぶ</button>`;
     $('overlay').hidden = false;
-    $('goBtn').onclick = () => { Sound.init(); kind === 'help' ? UI.resume() : Game.start(); };
+    $('goBtn').onclick = () => {
+      Sound.init();
+      if (kind === 'help') UI.resume();
+      else if (kind === 'report' || kind === 'fainted') Game.nextDive();
+      else Game.start();
+    };
+    const rb = $('resetBtn');
+    if (rb) rb.onclick = () => {   // 2回押しでリセット（誤操作防止）
+      if (rb.dataset.armed) { Progress.reset(); UI.show('title'); }
+      else { rb.dataset.armed = '1'; rb.textContent = 'もう一度押すとレベル1に戻ります'; }
+    };
     $('goBtn').focus();
   },
   hide() { $('overlay').hidden = true; },
@@ -1208,26 +1339,30 @@ const UI = {
   resume() { if (Game.state === 'pause') { Game.state = 'play'; UI.hide(); } },
   hud() {
     const p = Player;
-    $('o2').style.width = (p.o2 / CONFIG.O2_MAX * 100) + '%';
-    $('hp').style.width = (p.hp / CONFIG.HP_MAX * 100) + '%';
-    $('gas').style.width = (p.gas / CONFIG.GAS_MAX * 100) + '%';
+    $('o2').style.width = (p.o2 / p.maxO2 * 100) + '%';
+    $('hp').style.width = (p.hp / p.maxHP * 100) + '%';
+    $('gas').style.width = (p.gas / p.maxGas * 100) + '%';
+    $('xp').style.width = (Progress.level >= CONFIG.LEVEL_MAX ? 100 : Progress.exp / Progress.need() * 100) + '%';
+    const lvText = `Lv.${Progress.level}`;
+    if ($('lvLabel').textContent !== lvText) $('lvLabel').textContent = lvText;
     $('o2').classList.toggle('fart', p.fartAir);
     $('o2Label').classList.toggle('fart', p.fartAir);
     $('o2').parentElement.classList.toggle('low', p.o2 < 25);
     $('hp').parentElement.classList.toggle('low', p.o2 <= 0 || p.fartAir || p.hp < 25);
     const canBreathe = p.gas >= CONFIG.BREATH_GAS;
-    $('gasMark').style.left = (CONFIG.BREATH_GAS / CONFIG.GAS_MAX * 100) + '%';
+    $('gasMark').style.left = Math.min(100, CONFIG.BREATH_GAS / p.maxGas * 100) + '%';
     $('gasMark').classList.toggle('ready', canBreathe);
     $('jetBtn').classList.toggle('empty', p.gas <= 0);
     $('breathBtn').classList.toggle('empty', !canBreathe);
     $('breathBtn').classList.toggle('ready', canBreathe && p.o2 < CONFIG.O2_LOW && p.underwater());
     $('breathBtn').style.setProperty('--p', Math.min(1, p.gas / CONFIG.BREATH_GAS).toFixed(3));
     Heart.draw();
-    const done = p.treasure >= Game.total;
-    const m = Math.max(0, Math.round((p.cy - World.waterTop) / T * CONFIG.METERS_PER_TILE));
+    const n = p.carried.length, done = n > 0 && Game.banked + n >= Game.total;
+    const m = p.depthM();
     const depth = World.inDeep(p.cy) ? `<span class="deep">水深 ${m}m・深海</span>` : `水深 ${m}m`;
+    const carry = n ? `・所持 ${n}` : '';
     const goal = done ? `<span class="t">船へ帰還せよ！</span><br>黄色の矢印の方向へ・${depth}`
-                      : `<span class="t">宝物 ${p.treasure} / ${Game.total}</span><br>${depth}`;
+                      : `<span class="t">宝物 ${Game.banked} / ${Game.total}${carry}</span><br>${depth}`;
     if ($('goal').innerHTML !== goal) $('goal').innerHTML = goal;
   },
 };
